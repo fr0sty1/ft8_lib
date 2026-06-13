@@ -150,6 +150,20 @@ ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interf
     // and the word after that may be a grid or signal report
     parse_position = copy_token(extra, sizeof(extra), parse_position);
 
+    // Contest exchange "CALL CALL R <grid>": the copy above grabbed only "R"; pull in the
+    // following 4-char grid so `extra` becomes "R <grid>" (packgrid sets the ir flag for it).
+    if (extra[0] == 'R' && extra[1] == '\0' && parse_position[0])
+    {
+        char g[8];
+        const char* after = copy_token(g, sizeof(g), parse_position);
+        if (in_range(g[0], 'A', 'R') && in_range(g[1], 'A', 'R') && is_digit(g[2]) && is_digit(g[3]) && g[4] == '\0')
+        {
+            extra[1] = ' ';
+            extra[2] = g[0]; extra[3] = g[1]; extra[4] = g[2]; extra[5] = g[3]; extra[6] = '\0';
+            parse_position = after;
+        }
+    }
+
     LOG(LOG_DEBUG, "ftx_message_encode: parsed '%s' '%s' '%s'; remaining chars '%s'\n", call_to, call_de, extra, parse_position);
 
     if (call_to[sizeof(call_to) - 1] != '\0')
@@ -1061,16 +1075,23 @@ static uint16_t packgrid(const char* grid4)
     if (equals(grid4, "73"))
         return MAXGRID4 + 4;
 
-    // TODO: Check for "R " prefix before a 4 letter grid
+    // "R " prefix before a 4 letter grid (contest roger + grid exchange) -> set the ir flag.
+    const char* g = grid4;
+    uint16_t ir = 0;
+    if (grid4[0] == 'R' && grid4[1] == ' ')
+    {
+        g = grid4 + 2;
+        ir = 0x8000;
+    }
 
     // Check for standard 4 letter grid
-    if (in_range(grid4[0], 'A', 'R') && in_range(grid4[1], 'A', 'R') && is_digit(grid4[2]) && is_digit(grid4[3]))
+    if (in_range(g[0], 'A', 'R') && in_range(g[1], 'A', 'R') && is_digit(g[2]) && is_digit(g[3]))
     {
-        uint16_t igrid4 = (grid4[0] - 'A');
-        igrid4 = igrid4 * 18 + (grid4[1] - 'A');
-        igrid4 = igrid4 * 10 + (grid4[2] - '0');
-        igrid4 = igrid4 * 10 + (grid4[3] - '0');
-        return igrid4;
+        uint16_t igrid4 = (g[0] - 'A');
+        igrid4 = igrid4 * 18 + (g[1] - 'A');
+        igrid4 = igrid4 * 10 + (g[2] - '0');
+        igrid4 = igrid4 * 10 + (g[3] - '0');
+        return igrid4 | ir;
     }
 
     // Parse report: +dd / -dd / R+dd / R-dd
