@@ -250,6 +250,121 @@ int ftx_find_candidates(const ftx_waterfall_t* wf, int num_candidates, ftx_candi
     return heap_size;
 }
 
+// ---- streaming candidate search -------------------------------------------
+// These mirror the inner body of ftx_find_candidates but are driven one time
+// offset at a time, so the search can run incrementally as the waterfall fills.
+
+#define FTX_TIME_OFFSET_MIN (-10)
+#define FTX_TIME_OFFSET_MAX (20) // exclusive, matches ftx_find_candidates' loop bound
+
+// Frequency-bin stride between memory-bus yields during the streaming search (see
+// ftx_bus_breathe). Small enough that each cache-line-fill burst between yields
+// stays under the LCD controller's FIFO drain time.
+#define FTX_BREATHE_STRIDE 16
+
+void (*ftx_bus_breathe)(void) = 0;
+
+// Largest message-relative block index referenced by the sync score (its forward
+// time-neighbour is one block beyond this). A time offset T is fully and finally
+// scoreable once T + this + 1 < num_blocks (all sync reads are in bounds).
+static int ftx_last_sync_block(const ftx_waterfall_t* wf)
+{
+    return (wf->protocol == FTX_PROTOCOL_FT4)
+               ? (1 + FT4_SYNC_OFFSET * (FT4_NUM_SYNC - 1) + (FT4_LENGTH_SYNC - 1))
+               : (FT8_SYNC_OFFSET * (FT8_NUM_SYNC - 1) + (FT8_LENGTH_SYNC - 1));
+}
+
+// Score every (time_sub, freq_sub, freq_offset) at a fixed time_offset into the
+// heap. Identical scoring/heap logic to ftx_find_candidates.
+static void ftx_search_time_offset(const ftx_waterfall_t* wf, int num_candidates,
+                                   ftx_candidate_t heap[], int* p_heap_size, int min_score,
+                                   int time_offset)
+{
+    int (*sync_fun)(const ftx_waterfall_t*, const ftx_candidate_t*) =
+        (wf->protocol == FTX_PROTOCOL_FT4) ? ft4_sync_score : ft8_sync_score;
+    int num_tones = (wf->protocol == FTX_PROTOCOL_FT4) ? 4 : 8;
+
+    int heap_size = *p_heap_size;
+    ftx_candidate_t candidate;
+    candidate.time_offset = time_offset;
+    for (candidate.time_sub = 0; candidate.time_sub < wf->time_osr; ++candidate.time_sub)
+    {
+        for (candidate.freq_sub = 0; candidate.freq_sub < wf->freq_osr; ++candidate.freq_sub)
+        {
+            for (candidate.freq_offset = 0; (candidate.freq_offset + num_tones - 1) < wf->num_bins; ++candidate.freq_offset)
+            {
+                // Periodically yield the memory bus so a concurrent display DMA
+                // master isn't starved by this scan's SDRAM cache-line bursts.
+                if (ftx_bus_breathe && (candidate.freq_offset % FTX_BREATHE_STRIDE) == 0)
+                    ftx_bus_breathe();
+
+                candidate.score = sync_fun(wf, &candidate);
+                if (candidate.score < min_score)
+                    continue;
+                if ((heap_size == num_candidates) && (candidate.score > heap[0].score))
+                {
+                    --heap_size;
+                    heap[0] = heap[heap_size];
+                    heapify_down(heap, heap_size);
+                }
+                if (heap_size < num_candidates)
+                {
+                    heap[heap_size] = candidate;
+                    ++heap_size;
+                    heapify_up(heap, heap_size);
+                }
+            }
+        }
+    }
+    *p_heap_size = heap_size;
+}
+
+void ftx_find_candidates_stream_reset(ftx_streaming_finder_t* finder, int num_candidates, int min_score)
+{
+    finder->heap_size = 0;
+    finder->num_candidates = num_candidates;
+    finder->min_score = min_score;
+    finder->next_time_offset = FTX_TIME_OFFSET_MIN;
+}
+
+void ftx_find_candidates_stream_update(ftx_streaming_finder_t* finder, const ftx_waterfall_t* wf, ftx_candidate_t heap[])
+{
+    // A time offset T is "stable" (score won't change as more blocks arrive) once
+    // its highest sync read and that read's forward neighbour are both in bounds.
+    int stable_max = wf->num_blocks - ftx_last_sync_block(wf) - 2;
+    while (finder->next_time_offset <= stable_max && finder->next_time_offset < FTX_TIME_OFFSET_MAX)
+    {
+        ftx_search_time_offset(wf, finder->num_candidates, heap, &finder->heap_size,
+                               finder->min_score, finder->next_time_offset);
+        ++finder->next_time_offset;
+    }
+}
+
+int ftx_find_candidates_stream_finish(ftx_streaming_finder_t* finder, const ftx_waterfall_t* wf, ftx_candidate_t heap[])
+{
+    // Score any offsets not yet covered at the current (final) num_blocks. These
+    // get the same boundary-clamped partial scores the batch search would give.
+    while (finder->next_time_offset < FTX_TIME_OFFSET_MAX)
+    {
+        ftx_search_time_offset(wf, finder->num_candidates, heap, &finder->heap_size,
+                               finder->min_score, finder->next_time_offset);
+        ++finder->next_time_offset;
+    }
+
+    // Sort the heap into descending score order (same tail as ftx_find_candidates).
+    int len_unsorted = finder->heap_size;
+    int total = len_unsorted;
+    while (len_unsorted > 1)
+    {
+        ftx_candidate_t tmp = heap[len_unsorted - 1];
+        heap[len_unsorted - 1] = heap[0];
+        heap[0] = tmp;
+        len_unsorted--;
+        heapify_down(heap, len_unsorted);
+    }
+    return total;
+}
+
 static void ft4_extract_likelihood(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, float* log174)
 {
     const WF_ELEM_T* mag = get_cand_mag(wf, cand); // Pointer to 4 magnitude bins of the first symbol

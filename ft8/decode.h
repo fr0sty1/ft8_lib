@@ -80,6 +80,33 @@ typedef struct
 /// @return Number of candidates filled in the heap
 int ftx_find_candidates(const ftx_waterfall_t* power, int num_candidates, ftx_candidate_t heap[], int min_score);
 
+/// Streaming variant of ftx_find_candidates: accumulate the sync (Costas) search
+/// incrementally while the waterfall is still being filled, so it is finished off
+/// the critical path by the time the slot ends. A time offset is scored as soon as
+/// all of its sync symbols (and their time neighbours) are present in the waterfall;
+/// its score is then final and bit-identical to the batch result. Usage per slot:
+///   reset() once; update() after blocks are appended to wf (scores newly-complete
+///   offsets into the heap); finish() when ready to decode (scores any remaining
+///   offsets at the current num_blocks, heap-sorts descending, returns the count).
+typedef struct
+{
+    int heap_size;        ///< candidates currently in the heap
+    int num_candidates;   ///< heap capacity
+    int min_score;        ///< pruning threshold
+    int next_time_offset; ///< lowest time offset not yet scored
+} ftx_streaming_finder_t;
+
+/// Optional hook called periodically inside the streaming candidate search's inner
+/// loop. A host can point this at a brief routine that touches no external memory,
+/// yielding the memory bus so a concurrent display/DMA master (e.g. an LCD
+/// controller scanning a framebuffer out of the same SDRAM) isn't starved by the
+/// search's cache-line-fill bursts. NULL (default) = no-op. See ftx_search granularity.
+extern void (*ftx_bus_breathe)(void);
+
+void ftx_find_candidates_stream_reset(ftx_streaming_finder_t* finder, int num_candidates, int min_score);
+void ftx_find_candidates_stream_update(ftx_streaming_finder_t* finder, const ftx_waterfall_t* wf, ftx_candidate_t heap[]);
+int ftx_find_candidates_stream_finish(ftx_streaming_finder_t* finder, const ftx_waterfall_t* wf, ftx_candidate_t heap[]);
+
 /// Attempt to decode a message candidate. Extracts the bit probabilities, runs LDPC decoder, checks CRC and unpacks the message in plain text.
 /// @param[in] power Waterfall data collected during message slot
 /// @param[in] cand Candidate to decode
