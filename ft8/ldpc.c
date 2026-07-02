@@ -17,6 +17,19 @@
 #include <stdlib.h>
 #include <stdbool.h>
 
+// FT8-Disco early-bail tuning for bp_decode (patches/ft8-ldpc-early-bail.md).
+// A real signal keeps finding new parity-error minima as BP converges toward a
+// codeword; noise drops to a plateau and then stops improving. So we bail when
+// min_errors has STAGNATED (no new minimum) for a few iters, after a warm-up.
+// (An absolute threshold doesn't work: BP reduces parity violations on noise
+// too -- it just fails CRC -- so noise also dips to a low-ish error count.)
+#ifndef BP_BAIL_WARMUP_ITERS
+#define BP_BAIL_WARMUP_ITERS 3
+#endif
+#ifndef BP_BAIL_STAGNANT_ITERS
+#define BP_BAIL_STAGNANT_ITERS 4
+#endif
+
 static int ldpc_check(uint8_t codeword[]);
 static float fast_tanh(float x);
 static float fast_atanh(float x);
@@ -133,6 +146,7 @@ void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
     float toc[FTX_LDPC_M][7];
 
     int min_errors = FTX_LDPC_M;
+    int stagnant = 0; // iters since min_errors last improved (FT8-Disco early-bail)
 
     // initialize message data
     for (int n = 0; n < FTX_LDPC_N; ++n)
@@ -163,11 +177,19 @@ void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
         {
             // we have a better guess - update the result
             min_errors = errors;
+            stagnant = 0;
 
             if (errors == 0)
             {
                 break; // Found a perfect answer
             }
+        }
+        else if (iter >= BP_BAIL_WARMUP_ITERS && ++stagnant >= BP_BAIL_STAGNANT_ITERS)
+        {
+            // FT8-Disco early-bail: no new error minimum for several iters -> this
+            // candidate has plateaued (noise). Abandon it and save the rest of the
+            // iterations. Real signals keep improving until they converge.
+            break;
         }
 
         // Send messages from bits to check nodes
